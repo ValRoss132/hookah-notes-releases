@@ -1,0 +1,45 @@
+name: Publish signed Windows release
+on:
+  push:
+    branches: ['packages/v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify signature, version, ZIP and file list
+        run: |
+          set -euo pipefail
+          git show HEAD^:release.pub > "$RUNNER_TEMP/key"
+          python3 - <<'PY'
+          import json, os, re, hashlib, subprocess, base64, zipfile
+          from pathlib import Path
+          tag = os.environ['GITHUB_REF_NAME'].split('/')[-1]
+          if not re.fullmatch(r'v\d+\.\d+\.\d+',tag): raise ValueError('version')
+          root = Path(os.environ['RUNNER_TEMP'])
+          key = base64.b64decode((root/'key').read_text())
+          (root/'key.der').write_bytes(bytes.fromhex('302a300506032b6570032100')+key)
+          data = json.loads(Path('update.json').read_text())
+          payload = base64.b64decode(data['Payload'],validate=True)
+          (root/'payload').write_bytes(payload)
+          (root/'signature').write_bytes(base64.b64decode(data['Signature'],validate=True))
+          subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey',str(root/'key.der'),'-keyform','DER','-rawin','-in',str(root/'payload'),'-sigfile',str(root/'signature')],check=True)
+          meta = json.loads(payload)
+          archive = Path('HookahNotes-Windows-x64.zip')
+          if meta['Version']!=tag or archive.stat().st_size!=meta['Size'] or hashlib.sha256(archive.read_bytes()).hexdigest()!=meta['SHA256']: raise ValueError('package')
+          if sorted(zipfile.ZipFile(archive).namelist())!=['HookahNotes.exe','README.txt']: raise ValueError('files')
+          (root/'notes').write_text(meta['Notes']+'\n\nSHA-256 · '+meta['SHA256']+'\n')
+          PY
+      - name: Publish only Windows and update metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#packages/}"
+          gh release create "$tag" HookahNotes-Windows-x64.zip update.json --target "$(git rev-parse HEAD^)" --title "Hookah Notes $tag · Windows x64" --notes-file "$RUNNER_TEMP/notes" --latest
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
